@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from collections.abc import Sequence
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -26,6 +27,7 @@ MODEL = "hypogen-metered-mock"
 MOCK_BASE = "http://127.0.0.1/v1"
 TOKEN_UNITS = re.compile(r"[A-Za-z0-9]+|[^\s]")
 FIXTURES = ("fixtures/shutdown.json", "examples/asml-q3.json")
+SYNTHETIC_EVENTS = Path(__file__).with_name("synthetic-events.json")
 
 
 class LiveOptions(BaseModel):
@@ -61,8 +63,8 @@ def hypogen_fingerprint() -> str:
     for path in sorted((*root.rglob("*.py"), *(root / item for item in FIXTURES))):
         digest.update(path.relative_to(root).as_posix().encode() + b"\0")
         digest.update(sha256(path.read_bytes()).digest())
-    source = Path(__file__).with_name("evidence.py")
-    digest.update(sha256(source.read_bytes()).digest())
+    for source in (Path(__file__).with_name("evidence.py"), SYNTHETIC_EVENTS):
+        digest.update(sha256(source.read_bytes()).digest())
     return digest.hexdigest()
 
 
@@ -78,10 +80,17 @@ def fixture_preflight(_spec: PythonTargetSpec) -> str:
 class MeteredHTTP:
     """Replace the Hypogen adapter's HTTPX binding for a single generation."""
 
-    def __init__(self, client: httpx.Client, trace: TraceSink, options: LiveOptions | None = None):
+    def __init__(
+        self,
+        client: httpx.Client,
+        trace: TraceSink,
+        options: LiveOptions | None = None,
+        cache_namespace: str | None = None,
+    ):
         self.client = client
         self.trace = trace
         self.options = options
+        self.cache_namespace = cache_namespace
 
     def __getattr__(self, name: str) -> Any:
         return getattr(httpx, name)
@@ -89,12 +98,24 @@ class MeteredHTTP:
     def post(self, url: str, **kwargs: Any) -> httpx.Response:
         options = self.options
         if options is not None:
-            kwargs["json"]["max_completion_tokens"] = options.max_completion_tokens
-        with self.trace.model_call(max_cost_usd=options.max_call_usd if options else 0) as call:
-            response = self.client.post(url, **kwargs)
-            if options is not None:
+            body = kwargs["json"]
+            body["max_completion_tokens"] = options.max_completion_tokens
+            if self.cache_namespace is not None:
+                system = body["messages"][0]
+                system["content"] = f"Benchmark pair {self.cache_namespace}.\n{system['content']}"
+            request = self.client.build_request("POST", url, **kwargs)
+            digest = (
+                sha256(request.content).hexdigest() if self.cache_namespace is not None else None
+            )
+            with self.trace.model_call(
+                max_cost_usd=options.max_call_usd,
+                request_sha256=digest,
+            ) as call:
+                response = self.client.send(request)
                 read_completion(response, call)
-                return response
+            return response
+        with self.trace.model_call(max_cost_usd=0) as call:
+            response = self.client.post(url, **kwargs)
             response.raise_for_status()
             completion = response.json()["choices"][0]["message"]["content"]
             call.estimate_usage(
@@ -104,7 +125,19 @@ class MeteredHTTP:
         return response
 
 
-def mock_engine(trace: TraceSink) -> Any:
+def model_payload(
+    data: dict[str, JsonValue], trace: TraceSink, duplicate_refs: tuple[str, ...]
+) -> dict[str, JsonValue]:
+    if duplicate_refs:
+        owner = evidence_owner(data)
+        rows = evidence_rows(owner)
+        duplicate_rows = [row for row in rows if row["id"] in duplicate_refs]
+        updated = {**owner, "evidence": [*rows, *duplicate_rows]}
+        data = {**data, "report": updated} if "report" in data else updated
+    return optimize_evidence(data, trace.apply_context)
+
+
+def mock_engine(trace: TraceSink, duplicate_refs: tuple[str, ...] = ()) -> Any:
     from research_app import adapters
 
     fixture = adapters.LinkedFixture()
@@ -120,7 +153,7 @@ def mock_engine(trace: TraceSink) -> Any:
             }
 
         def _generate(self, schema: Any, instruction: str, data: dict[str, JsonValue]) -> Any:
-            projected = optimize_evidence(data, trace.apply_context)
+            projected = model_payload(data, trace, duplicate_refs)
 
             def respond(request: httpx.Request) -> httpx.Response:
                 if request.method != "POST" or str(request.url) != f"{MOCK_BASE}/chat/completions":
@@ -160,7 +193,9 @@ def mock_engine(trace: TraceSink) -> Any:
     return MeteredLive()
 
 
-def live_engine(trace: TraceSink) -> Any:
+def live_engine(
+    trace: TraceSink, duplicate_refs: tuple[str, ...] = (), *, cache_namespace: str | None = None
+) -> Any:
     from research_app import adapters
 
     spec = trace.target
@@ -179,10 +214,12 @@ def live_engine(trace: TraceSink) -> Any:
             }
 
         def _generate(self, schema: Any, instruction: str, data: dict[str, JsonValue]) -> Any:
-            projected = optimize_evidence(data, trace.apply_context)
+            projected = model_payload(data, trace, duplicate_refs)
             verify_cutoff(evidence_owner(projected))
             with httpx.Client(trust_env=False, follow_redirects=False) as client:
-                with patch.object(adapters, "httpx", MeteredHTTP(client, trace, options)):
+                with patch.object(
+                    adapters, "httpx", MeteredHTTP(client, trace, options, cache_namespace)
+                ):
                     return super()._generate(schema, instruction, projected)
 
     return MeteredLive()
@@ -198,12 +235,43 @@ def verify_financial_inputs(report: dict[str, JsonValue], expected: dict[str, Js
         raise ValueError("Hypogen financial source citation is not visible")
 
 
+def citation_refs(value: JsonValue) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise PermanentTargetError("Citation references must be a list of strings")
+    return tuple(item for item in value if isinstance(item, str))
+
+
 def run(task_input: dict[str, JsonValue], trace: TraceSink) -> JsonValue:
-    return run_case(task_input, mock_engine(trace))
+    refs = citation_refs(task_input.get("duplicate_refs", []))
+    return run_case(task_input, mock_engine(trace, refs))
 
 
 def run_live(task_input: dict[str, JsonValue], trace: TraceSink) -> JsonValue:
-    return run_case(task_input, live_engine(trace))
+    refs = citation_refs(task_input.get("duplicate_refs", []))
+    return run_case(task_input, live_engine(trace, refs))
+
+
+def run_cache(task_input: dict[str, JsonValue], trace: TraceSink) -> JsonValue:
+    namespace = task_input.get("cache_namespace")
+    if not isinstance(namespace, str) or re.fullmatch(r"[a-f0-9]{32}", namespace) is None:
+        raise PermanentTargetError("A cache case requires a generated pair namespace")
+    return run_case(task_input, live_engine(trace, cache_namespace=namespace))
+
+
+def load_synthetic_event(name: str, appendix_rows: int) -> dict[str, Any]:
+    events = json.loads(SYNTHETIC_EVENTS.read_text(encoding="utf-8"))
+    event = events.get(name)
+    if event is None:
+        raise PermanentTargetError("Unknown synthetic Hypogen event")
+    if appendix_rows:
+        paragraphs = event["documents"][0]["paragraphs"]
+        rows = (
+            f"第 {index:03d} 批抽查只記錄設備、批次與覆核時間。"
+            "驗收狀態依對應的原始文件判定；本附表無法直接證明客戶訂單或最終出貨。"
+            for index in range(1, appendix_rows + 1)
+        )
+        paragraphs["appendix"] += "\n" + "\n".join(rows)
+    return event
 
 
 def run_case(task_input: dict[str, JsonValue], engine: Any) -> JsonValue:
@@ -214,8 +282,15 @@ def run_case(task_input: dict[str, JsonValue], engine: Any) -> JsonValue:
     operation = task_input["operation"]
     app_files = Path(research_app.__file__).resolve().parent
     historical = operation in ("historical-cutoff", "historical-evidence")
-    fixture = app_files / (FIXTURES[1] if historical else FIXTURES[0])
-    event_data = json.loads(fixture.read_text(encoding="utf-8"))
+    synthetic = task_input.get("fixture")
+    if isinstance(synthetic, str):
+        length = task_input.get("appendix_rows", 0)
+        if type(length) is not int or not 0 <= length <= 128:
+            raise PermanentTargetError("Use between 0 and 128 synthetic appendix rows")
+        event_data = load_synthetic_event(synthetic, length)
+    else:
+        fixture = app_files / (FIXTURES[1] if historical else FIXTURES[0])
+        event_data = json.loads(fixture.read_text(encoding="utf-8"))
     event_data["search_mode"] = "off"
     if "as_of" in task_input:
         event_data["as_of"] = task_input["as_of"]
@@ -237,8 +312,10 @@ def run_case(task_input: dict[str, JsonValue], engine: Any) -> JsonValue:
             }
         if operation in ("evidence-state", "historical-evidence"):
             rows = evidence_rows(report)
-            return {
-                "evidence_ids": [row["id"] for row in rows],
+            ids = [row["id"] for row in rows]
+            refs: Sequence[str] = citation_refs(task_input.get("inspect_refs", []))
+            result = {
+                "evidence_ids": ids,
                 "latest_publication": max(
                     datetime.fromisoformat(str(row["published_at"])) for row in rows
                 ).isoformat(),
@@ -247,6 +324,9 @@ def run_case(task_input: dict[str, JsonValue], engine: Any) -> JsonValue:
                 ).isoformat(),
                 "financial_inputs": report.get("model_inputs"),
             }
+            if refs:
+                result["present"] = {ref: ref in ids for ref in refs}
+            return result
         if operation == "recompute":
             lots = task_input.get("lots", 300)
             question = Question(

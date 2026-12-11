@@ -2,6 +2,7 @@ import json
 import os
 import sys
 from contextlib import nullcontext
+from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType
@@ -200,6 +201,7 @@ def test_hypogen_live_experiment_meters_provider_usage(
     prepare.main()
     monkeypatch.setenv("RESEARCH_LLM_API_KEY", "fixture-live-key")
     received = []
+    cache_requests = []
     linked = adapters.LinkedFixture()
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -210,6 +212,11 @@ def test_hypogen_live_experiment_meters_provider_usage(
         assert body["max_completion_tokens"] == 2000
         payload = json.loads(body["messages"][1]["content"])
         received.append(payload)
+        cached_tokens, cost = 12, "0.001"
+        if body["messages"][0]["content"].startswith("Benchmark pair "):
+            warm = request.content in cache_requests
+            cache_requests.append(request.content)
+            cached_tokens, cost = (32, "0.0004") if warm else (0, "0.001")
         if "question" in payload:
             question = payload["question"]
             answer = linked.answer(payload["report"], question)
@@ -236,8 +243,8 @@ def test_hypogen_live_experiment_meters_provider_usage(
                 "usage": {
                     "prompt_tokens": 42,
                     "completion_tokens": 8,
-                    "cost_usd": "0.001",
-                    "prompt_tokens_details": {"cached_tokens": 12},
+                    "cost_usd": cost,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
                 },
             },
         )
@@ -259,8 +266,30 @@ def test_hypogen_live_experiment_meters_provider_usage(
     result = cli.invoke(app, [*command, "--out", str(output)])
     assert result.exit_code == 0, (result.output, result.exception)
     comparison = json.loads((output / "comparison.json").read_text())
-    assert comparison["validation"]["confirmed"] == ["evidence-dedup", "evidence-projection"]
-    assert comparison["baseline"]["usage_sources"] == {"provider": 8}
-    assert comparison["baseline"]["known_cached_input_tokens"] == 96
-    assert comparison["validation"]["baseline"]["successful_trials"] == 5
+    assert comparison["validation"]["confirmed"] == ["evidence-dedup", "projection-then-dedup"]
+    assert comparison["baseline"]["successful_trials"] == 8
+    assert comparison["baseline"]["usage_sources"] == {"provider": 11}
+    assert comparison["baseline"]["known_cached_input_tokens"] == 132
+    assert comparison["validation"]["baseline"]["successful_trials"] == 7
     assert b"fixture-live-key" not in (output / "baseline/baseline.sqlite3").read_bytes()
+
+    cache = import_module("examples.hypogen.cache_benchmark")
+    cache_out = tmp_path / "cache"
+    suite = config / "live-suite.yaml"
+    cache.run_cache_benchmark(suite, cache_out, 2, Decimal("0.1"), dry_run=True)
+    assert not cache_requests and not cache_out.exists()
+    report = cache.run_cache_benchmark(suite, cache_out, 2, Decimal("0.1"))
+    assert report.pair_statuses == {"confirmed_hit": 2}
+    assert report.committed_usd == Decimal("0.0028")
+    assert report.cold.usd_per_success == Decimal("0.001")
+    assert report.warm.usd_per_success == Decimal("0.0004")
+    assert report.warm.cache_ratio == pytest.approx(32 / 42)
+    assert report.confirmed_paired_median_latency_delta_ms is not None
+    assert len(cache_requests) == 4
+    assert cache_requests[0] == cache_requests[1] != cache_requests[2] == cache_requests[3]
+    assert (cache_out / "cache-comparison.html").is_file()
+
+    partial = cache.run_cache_benchmark(suite, tmp_path / "cache-capped", 2, Decimal("0.01"))
+    assert partial.stop_reason == "max_usd"
+    assert partial.pair_statuses == {"incomplete": 2}
+    assert len(cache_requests) == 5

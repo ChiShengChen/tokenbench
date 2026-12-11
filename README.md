@@ -117,7 +117,7 @@ Reports retain the check path and reason, such as `missing_item` or `after_cutof
 
 Optionally add `price_snapshot: prices.json` to the suite to estimate USD cost from frozen per-million input and output rates. The bundled `prices.json` shows the v1 format. Provider-reported cost and token counts take precedence. Cache-read and reasoning counts are included within input and output totals respectively. A snapshot can set `cached_input_usd_per_million` to price cached reads separately. When a call reports cached reads and has neither a provider charge nor a matching cached rate, its cost is unknown.
 
-The [Hypogen example](examples/hypogen/README.md) meters a research app's model requests with an in-process mock and compares exact evidence deduplication and field projection on six cases.
+The [Hypogen example](examples/hypogen/README.md) compares evidence policies on 23 frozen cases. It can also measure cold and warm prompt requests against a configured model provider under a shared USD cap.
 
 ### Compare two revisions in CI
 

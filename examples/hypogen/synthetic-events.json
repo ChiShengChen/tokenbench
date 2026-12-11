@@ -1,0 +1,98 @@
+{
+  "yield-window": {
+    "event_text": "虛構事件。SYN-Y 提交新封裝線的良率稽核，交易假說取決於稽核結果何時公開並可取得。",
+    "research_target": "虛構良率公司（SYN-Y）",
+    "research_horizon": "2025Q2",
+    "as_of": "2025-04-23T09:00:00+08:00",
+    "documents": [
+      {
+        "id": "yield-release",
+        "source": "虛構良率稽核",
+        "kind": "disclosure",
+        "synthetic": true,
+        "published_at": "2025-04-22T00:30:00Z",
+        "obtained_at": "2025-04-22T08:35:00+08:00",
+        "paragraphs": {"metric": "新封裝線連續三週良率達 92%。試產批次不計入商用出貨。", "appendix": "逐批抽查紀錄。"}
+      },
+      {
+        "id": "yield-restatement",
+        "source": "虛構後續更正",
+        "kind": "disclosure",
+        "synthetic": true,
+        "published_at": "2025-04-22T01:00:00Z",
+        "obtained_at": "2025-04-23T01:00:00Z",
+        "paragraphs": {"metric": "追加稽核後良率為 89%，原因仍待確認。"}
+      }
+    ]
+  },
+  "thermal-approval": {
+    "event_text": "虛構事件。SYN-T 的冷卻模組送樣資格由客戶公告，經銷商引用同一段文字。送樣資格與量產訂單分開觀察。",
+    "research_target": "虛構散熱公司（SYN-T）",
+    "research_horizon": "2025Q3",
+    "as_of": "2025-07-10T09:00:00+08:00",
+    "documents": [
+      {
+        "id": "thermal-customer",
+        "source": "虛構客戶公告",
+        "kind": "disclosure",
+        "synthetic": true,
+        "published_at": "2025-07-10T08:00:00+08:00",
+        "obtained_at": "2025-07-10T00:05:00Z",
+        "paragraphs": {"approval": "SYN-T 通過散熱模組送樣資格，量產訂單仍未確認。", "appendix": "送樣稽核紀錄。"}
+      },
+      {
+        "id": "thermal-repost",
+        "source": "虛構經銷商轉載",
+        "kind": "disclosure",
+        "synthetic": true,
+        "published_at": "2025-07-10T00:10:00Z",
+        "obtained_at": "2025-07-10T08:15:00+08:00",
+        "paragraphs": {"approval": "SYN-T 通過散熱模組送樣資格，量產訂單仍未確認。"}
+      },
+      {
+        "id": "thermal-order",
+        "source": "虛構訂單修訂",
+        "kind": "disclosure",
+        "synthetic": true,
+        "published_at": "2025-07-10T01:00:00.001Z",
+        "obtained_at": "2025-07-10T09:00:00.001+08:00",
+        "paragraphs": {"order": "確認一筆試量產訂單，交貨窗口仍待排定。"}
+      }
+    ]
+  },
+  "shipment-boundary": {
+    "event_text": "虛構事件。SYN-S 有設備訂單與海關更新。研究截止時點要區分原始訂單、已報關與客戶驗收。",
+    "research_target": "虛構設備公司（SYN-S）",
+    "research_horizon": "2025Q4",
+    "as_of": "2025-10-05T09:00:00+08:00",
+    "documents": [
+      {
+        "id": "shipment-order",
+        "source": "虛構設備訂單",
+        "kind": "disclosure",
+        "synthetic": true,
+        "published_at": "2025-10-04T23:50:00Z",
+        "obtained_at": "2025-10-05T07:51:00+08:00",
+        "paragraphs": {"order": "採購訂單包含四台設備，尚無客戶驗收資料。", "appendix": "逐台抽檢紀錄。"}
+      },
+      {
+        "id": "shipment-customs",
+        "source": "虛構海關快照",
+        "kind": "disclosure",
+        "synthetic": true,
+        "published_at": "2025-10-05T00:59:59.999Z",
+        "obtained_at": "2025-10-05T09:00:00+08:00",
+        "paragraphs": {"entry": "四台中有一台已報關。報關紀錄不包含驗收狀態。"}
+      },
+      {
+        "id": "shipment-acceptance",
+        "source": "虛構驗收通知",
+        "kind": "disclosure",
+        "synthetic": true,
+        "published_at": "2025-10-05T01:00:00Z",
+        "obtained_at": "2025-10-05T09:00:00.001+08:00",
+        "paragraphs": {"acceptance": "一台設備完成驗收。"}
+      }
+    ]
+  }
+}

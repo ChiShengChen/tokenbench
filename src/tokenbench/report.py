@@ -48,6 +48,7 @@ class CallSummary(UsageRecord):
     status: CallStatus
     error_type: str | None
     cost_upper_bound_usd: Decimal | None = None
+    request_sha256: str | None = None
 
 
 class AttemptSummary(BaseModel):

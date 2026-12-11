@@ -65,48 +65,14 @@ def main() -> None:
     if args.price_snapshot is not None:
         copyfile(args.price_snapshot, output / "prices.json")
         suite["price_snapshot"] = "prices.json"
-    experiment = {
-        "schema_version": 1,
-        "experiment_id": "hypogen-live",
-        "suite": "live-suite.yaml",
-        "budget": {"max_usd": str(args.budget_usd)},
-        "quality": {
-            "min_success_rate": "0.9",
-            "max_absolute_drop": "0",
-            "critical_task_ids": [
-                "qualification-before-publication",
-                "qualification-before-obtainment",
-                "qualification-at-obtainment",
-                "asml-source-provenance",
-                "uncited-supply",
-            ],
-            "validation_candidates": 2,
-        },
-        "candidates": [
-            {"name": "evidence-dedup", "policies": [{"id": "filter.deduplicate"}]},
-            {
-                "name": "evidence-projection",
-                "policies": [
-                    {
-                        "id": "filter.schema_projection",
-                        "parameters": {
-                            "allow_keys": [
-                                "id",
-                                "source",
-                                "quote",
-                                "synthetic",
-                                "kind",
-                                "text_format",
-                                "availability_basis",
-                                "published_at",
-                                "obtained_at",
-                            ],
-                        },
-                    }
-                ],
-            },
-        ],
-    }
+    experiment = yaml.safe_load((source / "evaluation-experiment.yaml").read_text(encoding="utf-8"))
+    experiment.update(
+        {
+            "experiment_id": "hypogen-live",
+            "suite": "live-suite.yaml",
+            "budget": {"max_usd": str(args.budget_usd)},
+        }
+    )
     for name, configuration in (("live-suite.yaml", suite), ("live-experiment.yaml", experiment)):
         (output / name).write_text(yaml.safe_dump(configuration, sort_keys=False), encoding="utf-8")
 

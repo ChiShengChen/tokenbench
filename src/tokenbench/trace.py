@@ -73,6 +73,7 @@ class TraceSink:
         provider: str | None = None,
         model: str | None = None,
         max_cost_usd: Decimal | int | None = None,
+        request_sha256: str | None = None,
     ) -> Iterator[ModelCall]:
         """Record one call even when the underlying call raises an exception."""
         if self._policies is not None:
@@ -85,6 +86,7 @@ class TraceSink:
             provider_id,
             model_id,
             str(reservation) if reservation is not None else None,
+            request_sha256,
         )
         call = ModelCall()
         started = perf_counter_ns()

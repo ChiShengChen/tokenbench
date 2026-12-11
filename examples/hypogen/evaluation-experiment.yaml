@@ -1,0 +1,32 @@
+schema_version: 1
+experiment_id: hypogen-frozen-evidence
+suite: evaluation-suite.yaml
+budget: {max_usd: '0'}
+quality:
+  min_success_rate: '0.9'
+  max_absolute_drop: '0'
+  critical_task_ids:
+    - qualification-before-publication
+    - qualification-before-obtainment
+    - qualification-at-obtainment
+    - asml-source-provenance
+    - uncited-supply
+    - yield-long-audit-duplicates
+    - thermal-distinct-citations
+    - thermal-before-repost-obtainment
+  validation_candidates: 2
+candidates:
+  - name: evidence-dedup
+    policies:
+      - id: filter.deduplicate
+  - name: evidence-projection
+    policies:
+      - id: filter.schema_projection
+        parameters:
+          allow_keys: &evidence-fields
+            [id, source, quote, synthetic, kind, text_format, availability_basis, published_at, obtained_at]
+  - name: projection-then-dedup
+    policies:
+      - id: filter.schema_projection
+        parameters: {allow_keys: *evidence-fields}
+      - id: filter.deduplicate

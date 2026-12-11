@@ -44,6 +44,7 @@ CREATE TABLE model_calls (
     model TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'running',
     error_type TEXT,
+    request_sha256 TEXT,
     input_tokens INTEGER,
     output_tokens INTEGER,
     cached_input_tokens INTEGER,
@@ -122,6 +123,10 @@ class Ledger:
             self.connection.execute(
                 "ALTER TABLE attempts ADD COLUMN grade_failures_json TEXT NOT NULL DEFAULT '[]'"
             )
+        if "request_sha256" not in {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(model_calls)")
+        }:
+            self.connection.execute("ALTER TABLE model_calls ADD COLUMN request_sha256 TEXT")
         for table in ("model_calls", "attempts"):
             self.connection.execute(
                 f"UPDATE {table} SET status = 'interrupted', error_type = 'ProcessInterrupted' "
@@ -159,12 +164,18 @@ class Ledger:
         )
 
     def start_call(
-        self, attempt_id: int, provider: str, model: str, bound: str | None = None
+        self,
+        attempt_id: int,
+        provider: str,
+        model: str,
+        bound: str | None = None,
+        request_sha256: str | None = None,
     ) -> int:
         cursor = self.connection.execute(
-            """INSERT INTO model_calls (attempt_id, provider, model, started_at, cost_upper_bound_usd)
-               VALUES (?, ?, ?, ?, ?)""",
-            (attempt_id, provider, model, now(), bound),
+            """INSERT INTO model_calls
+               (attempt_id, provider, model, started_at, cost_upper_bound_usd, request_sha256)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (attempt_id, provider, model, now(), bound, request_sha256),
         )
         assert cursor.lastrowid is not None
         return cursor.lastrowid
