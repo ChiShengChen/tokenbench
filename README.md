@@ -2,6 +2,8 @@
 
 TokenBench runs baselines for Python applications and OpenAI-compatible Chat Completions endpoints, plus deterministic policy experiments on targets with hooks. It grades each result by exact match and records attempts, model calls, usage, and policy events in SQLite. The bundled toy RAG suite runs end to end against frozen records and a deterministic fixture model.
 
+Follow the [offline benchmark SOP](SOP.md) to verify the baseline, screen policies, and replay a confirmed configuration.
+
 ```mermaid
 flowchart LR
     accTitle: TokenBench benchmark flow
