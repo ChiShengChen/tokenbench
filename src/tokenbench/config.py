@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     ValidationError,
     field_validator,
     model_validator,
@@ -37,6 +38,9 @@ class PythonTargetSpec(BaseTargetSpec):
     adapter: Literal["python"]
     entrypoint: Annotated[str, Field(pattern=r"^[\w.]+:[A-Za-z_]\w*$")]
     budgeted_model_calls: Annotated[bool, Field(strict=True)] = False
+    requires_usd_budget: Annotated[bool, Field(strict=True)] = False
+    options: dict[str, JsonValue] = Field(default_factory=dict)
+    preflight: Annotated[str, Field(pattern=r"^[A-Za-z_]\w*$")] | None = None
 
 
 class OpenAICompatibleSpec(BaseTargetSpec):
@@ -131,7 +135,7 @@ def load_cases(data: bytes, path: Path) -> list[TaskCase]:
         try:
             task = TaskCase.model_validate_json(line)
             canonical_json(task.input)
-            canonical_json(task.grader_spec.expected)
+            canonical_json(task.grader_spec.model_dump(mode="json"))
         except ValidationError as exc:
             raise ConfigurationError(
                 f"{location} has invalid task data: {describe_validation(exc)}"

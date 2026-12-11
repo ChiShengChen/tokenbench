@@ -16,6 +16,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from tokenbench.budget import BudgetLimits, BudgetStopped, ExperimentBudget, StopReason
+from tokenbench.checkpoint import run_directory
 from tokenbench.config import (
     ConfigurationError,
     LoadedSuite,
@@ -48,7 +49,7 @@ from tokenbench.report import (
     table,
     write_artifacts,
 )
-from tokenbench.runner import create_output, run_baseline, run_suite
+from tokenbench.runner import run_suite, suite_manifest
 from tokenbench.search import OptunaPlanner, SearchSettings
 from tokenbench.statistics import (
     BootstrapSettings,
@@ -59,7 +60,7 @@ from tokenbench.statistics import (
     paired_tasks,
 )
 from tokenbench.targets.base import TargetAdapter
-from tokenbench.targets.load import require_cost_bounds
+from tokenbench.targets.load import check_budget
 
 Slug = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")]
 
@@ -148,8 +149,9 @@ def load_experiment(path: Path) -> LoadedExperiment:
     suite = load_suite(
         suite_path, split="dev" if spec.screening or spec.search or spec.quality else None
     )
-    if spec.budget is not None and spec.budget.max_usd is not None:
-        require_cost_bounds(suite.spec.target)
+    check_budget(
+        suite.spec.target, capped=spec.budget is not None and spec.budget.max_usd is not None
+    )
     validation_suite = None
     if spec.quality is not None:
         validation_suite = load_suite(suite_path, split="validation", replace_split=True)
@@ -676,13 +678,49 @@ async def run_experiment(
     experiment: LoadedExperiment,
     target: TargetAdapter,
     output: Path,
+    *,
+    resume: bool = False,
+    budget_usd: Decimal | None = None,
 ) -> ExperimentSummary:
     verify_replay_target(experiment, target)
-    create_output(output)
     spec = experiment.spec
-    budget = ExperimentBudget(spec.budget) if spec.budget is not None else None
-    baseline = await run_baseline(experiment.suite, target, output / "baseline", budget)
-    phase = PhaseRunner(experiment.suite, target, output, baseline, budget, spec.quality)
+    limits = spec.budget
+    if budget_usd is not None:
+        if not resume or limits is None or limits.max_usd is None or budget_usd < limits.max_usd:
+            raise ConfigurationError(
+                "A USD override requires --resume and an equal or higher experiment cap"
+            )
+        limits = limits.model_copy(update={"max_usd": budget_usd})
+    budget = ExperimentBudget(limits) if limits is not None else None
+    fingerprint = content_fingerprint(
+        {
+            "experiment": experiment.fingerprint,
+            "baseline": suite_manifest(experiment.suite, target, CompiledPolicies()).model_dump(
+                mode="json"
+            ),
+            "validation": experiment.validation_suite.fingerprints
+            if experiment.validation_suite
+            else None,
+            "optuna": version("optuna") if spec.search is not None else None,
+        }
+    )
+    with run_directory(output, fingerprint, budget, resume=resume):
+        return await continue_experiment(experiment, target, output, budget, resume=resume)
+
+
+async def continue_experiment(
+    experiment: LoadedExperiment,
+    target: TargetAdapter,
+    output: Path,
+    budget: ExperimentBudget | None,
+    *,
+    resume: bool,
+) -> ExperimentSummary:
+    spec = experiment.spec
+    baseline = await run_suite(
+        experiment.suite, target, output / "baseline", CompiledPolicies(), budget, resume=resume
+    )
+    phase = PhaseRunner(experiment.suite, target, output, baseline, budget, spec.quality, resume)
     planner = (
         OptunaPlanner(spec.search, experiment.suite.spec.target.hooks)
         if spec.search is not None
@@ -733,6 +771,7 @@ async def run_experiment(
             validation,
             validation_evaluations,
             output,
+            budget.limits if budget is not None else None,
         )
     summary = ExperimentSummary(
         experiment_id=spec.experiment_id,
@@ -802,6 +841,7 @@ class PhaseRunner:
     baseline: BaselineSummary
     budget: ExperimentBudget | None
     quality: QualitySettings | None
+    resume: bool = False
 
     def baseline_point(self) -> ParetoPoint:
         complete = self.baseline.stop_reason is None
@@ -825,7 +865,7 @@ class PhaseRunner:
         choices: dict[str, int] | None = None,
     ) -> Evaluation:
         observed = await run_suite(
-            self.suite, self.target, self.output / name, policies, self.budget
+            self.suite, self.target, self.output / name, policies, self.budget, resume=self.resume
         )
         result = compare_candidate(name, self.baseline, observed, self.quality)
         result.search_choices = choices
@@ -910,10 +950,17 @@ async def validate_finalists(
     if reason := budget_cutoff(development.budget):
         return ValidationRun(ValidationSummary(status="not_run", reason=reason, selected=selected))
     output = development.output / "validation"
-    baseline = await run_baseline(
-        suite, development.target, output / "baseline", development.budget
+    baseline = await run_suite(
+        suite,
+        development.target,
+        output / "baseline",
+        CompiledPolicies(),
+        development.budget,
+        resume=development.resume,
     )
-    phase = PhaseRunner(suite, development.target, output, baseline, development.budget, quality)
+    phase = PhaseRunner(
+        suite, development.target, output, baseline, development.budget, quality, development.resume
+    )
     measured = []
     stopped = baseline.stop_reason
     if stopped is None:
@@ -946,9 +993,12 @@ def write_confirmed_replays(
     validation: ValidationSummary,
     evaluated: tuple[Evaluation, ...],
     output: Path,
+    budget_limits: BudgetLimits | None,
 ) -> dict[str, str]:
     paths = {}
     settings = experiment.spec.replay_settings()
+    if budget_limits is not None:
+        settings["budget"] = budget_limits.model_dump(mode="json")
     settings_hash = content_fingerprint(settings)
     for item in evaluated:
         name = item.result.name

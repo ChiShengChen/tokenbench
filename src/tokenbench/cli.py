@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import sys
 from contextlib import closing
+from decimal import Decimal, InvalidOperation
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
@@ -13,10 +14,11 @@ import typer
 from pydantic import ValidationError
 
 from tokenbench.budget import BudgetLimits, ExperimentBudget
+from tokenbench.compare import compare_runs, load_report
 from tokenbench.config import ConfigurationError, load_suite
 from tokenbench.experiment import load_experiment, run_experiment, verify_replay_target
 from tokenbench.runner import run_baseline
-from tokenbench.targets.load import load_target, require_cost_bounds
+from tokenbench.targets.load import check_budget, load_target
 
 app = typer.Typer(
     help="Initialize and run local TokenBench baselines and policy experiments.",
@@ -83,12 +85,16 @@ def baseline(
     budget_usd: Annotated[
         str | None, typer.Option(help="Maximum USD reserved or spent during the baseline.")
     ] = None,
+    resume: Annotated[bool, typer.Option(help="Resume the existing output checkpoint.")] = False,
 ) -> None:
     """Run an unmodified target and write a SQLite ledger and JSON/HTML summaries."""
     if out is None and not dry_run:
         raise typer.BadParameter("--out is required unless --dry-run is set")
+    if resume and dry_run:
+        raise typer.BadParameter("--resume and --dry-run cannot be combined")
     try:
         loaded = load_suite(suite)
+        check_budget(loaded.spec.target, capped=budget_usd is not None)
         target = load_target(loaded.spec.target, loaded.cases)
         budget = None
         if budget_usd is not None:
@@ -98,13 +104,12 @@ def baseline(
                 raise typer.BadParameter(
                     "use a nonnegative decimal amount", param_hint="--budget-usd"
                 ) from exc
-            require_cost_bounds(loaded.spec.target)
             budget = ExperimentBudget(limits)
         if dry_run:
             typer.echo(f"Valid suite {loaded.spec.suite_id!r}: {len(loaded.cases)} cases")
             return
         assert out is not None
-        summary = asyncio.run(run_baseline(loaded, target, out, budget))
+        summary = asyncio.run(run_baseline(loaded, target, out, budget, resume=resume))
     except (ConfigurationError, OSError, sqlite3.Error) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -126,8 +131,17 @@ def run(
     dry_run: Annotated[
         bool, typer.Option(help="Validate the suite, target, and policies without running trials.")
     ] = False,
+    resume: Annotated[bool, typer.Option(help="Resume the existing output checkpoint.")] = False,
+    budget_usd: Annotated[
+        str | None, typer.Option(help="Raise the experiment USD cap when resuming.")
+    ] = None,
 ) -> None:
     """Compare, screen, or search policy configurations against a baseline."""
+    if resume and dry_run:
+        raise typer.BadParameter("--resume and --dry-run cannot be combined")
+    if budget_usd is not None and not resume:
+        raise typer.BadParameter("--budget-usd on an experiment requires --resume")
+    override = nonnegative(budget_usd, "--budget-usd") if budget_usd is not None else None
     try:
         loaded = load_experiment(experiment)
         validation_cases = (
@@ -151,7 +165,9 @@ def run(
                 typer.echo(f"Independent validation: {len(loaded.validation_suite.cases)} cases")
             return
         output = out if out is not None else Path("runs") / loaded.spec.experiment_id
-        summary = asyncio.run(run_experiment(loaded, target, output))
+        summary = asyncio.run(
+            run_experiment(loaded, target, output, resume=resume, budget_usd=override)
+        )
     except (ConfigurationError, OSError, sqlite3.Error) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -169,3 +185,63 @@ def run(
     if summary.stop_reason is not None:
         typer.echo(f"Partial experiment: {summary.stop_reason}")
     typer.echo(f"Comparison written to {output}")
+
+
+def nonnegative(value: str, option: str) -> Decimal:
+    try:
+        number = Decimal(value)
+        if number.is_finite() and number >= 0:
+            return number
+    except InvalidOperation:
+        pass
+    raise typer.BadParameter("use a finite nonnegative decimal", param_hint=option)
+
+
+@app.command()
+def compare(
+    baseline: Annotated[Path, typer.Argument(help="Baseline suite summary.json.")],
+    candidate: Annotated[Path, typer.Argument(help="Candidate suite summary.json.")],
+    out: Annotated[
+        Path | None, typer.Option(help="Write the JSON gate result to this file.")
+    ] = None,
+    max_success_drop: Annotated[
+        str, typer.Option(help="Allowed success-rate drop as a fraction.")
+    ] = "0",
+    max_cost_per_success_increase_usd: Annotated[
+        str | None, typer.Option(help="Allowed USD increase per successful task.")
+    ] = None,
+    critical_task: Annotated[
+        list[str] | None, typer.Option(help="Fail on a regression for this task ID.")
+    ] = None,
+) -> None:
+    """Gate a candidate revision using two saved reports."""
+    drop = nonnegative(max_success_drop, "--max-success-drop")
+    if drop > 1:
+        raise typer.BadParameter("use a fraction between 0 and 1", param_hint="--max-success-drop")
+    cost = (
+        nonnegative(max_cost_per_success_increase_usd, "--max-cost-per-success-increase-usd")
+        if max_cost_per_success_increase_usd is not None
+        else None
+    )
+    try:
+        result = compare_runs(
+            load_report(baseline), load_report(candidate), drop, cost, set(critical_task or ())
+        )
+        if out is not None:
+            if out.resolve() in {baseline.resolve(), candidate.resolve()}:
+                raise ConfigurationError("Comparison output must differ from the input reports")
+            out.write_text(result.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    except (ConfigurationError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(
+        f"{result.paired_trials} paired trials, {result.baseline_successes} -> "
+        f"{result.candidate_successes} successes"
+    )
+    if result.cost_per_success_delta_usd is not None:
+        typer.echo(f"Cost per success change (USD): {result.cost_per_success_delta_usd:+}")
+    for regression in result.regressions:
+        typer.echo(f"Regression: {regression.task_id} (repetition {regression.repetition})")
+    if not result.passed:
+        typer.echo(f"Comparison failed: {', '.join(result.reasons)}", err=True)
+        raise typer.Exit(1)

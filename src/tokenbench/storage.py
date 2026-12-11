@@ -6,11 +6,15 @@ from pathlib import Path
 from time import perf_counter_ns
 from typing import Literal, TypeAlias
 
+from pydantic import TypeAdapter
+
 from tokenbench.policies.models import PolicyAudit
 from tokenbench.pricing import UsageRecord
+from tokenbench.tasks import GradeFailure
 
 AttemptStatus: TypeAlias = Literal["passed", "failed", "error", "interrupted"]
 CallStatus: TypeAlias = Literal["completed", "error", "interrupted"]
+GRADE_FAILURES = TypeAdapter(list[GradeFailure])
 
 _SCHEMA = """
 CREATE TABLE run_manifest (
@@ -28,6 +32,7 @@ CREATE TABLE attempts (
     status TEXT NOT NULL DEFAULT 'running',
     passed INTEGER,
     error_type TEXT,
+    grade_failures_json TEXT NOT NULL DEFAULT '[]',
     started_at TEXT NOT NULL,
     duration_ms REAL,
     UNIQUE(task_id, repetition, attempt)
@@ -76,23 +81,52 @@ def elapsed_ms(started: int) -> float:
 
 
 class Ledger:
-    def __init__(self, path: Path, manifest_json: str) -> None:
-        path.touch(exist_ok=False)
+    def __init__(self, path: Path, manifest_json: str, *, resume: bool = False) -> None:
+        existing = resume and path.is_file()
+        if not existing:
+            path.touch(exist_ok=False)
         self.connection = sqlite3.connect(path, isolation_level=None)
         self.connection.row_factory = sqlite3.Row
         try:
             self.connection.execute("PRAGMA foreign_keys = ON")
-            self.connection.executescript(_SCHEMA)
-            self.connection.execute(
-                "INSERT INTO run_manifest (id, manifest_json, started_at) VALUES (1, ?, ?)",
-                (manifest_json, now()),
-            )
+            if (
+                existing
+                and self.connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_manifest'"
+                ).fetchone()
+            ):
+                self.reopen(manifest_json)
+            else:
+                self.connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+                self.connection.execute(
+                    "INSERT INTO run_manifest (id, manifest_json, started_at) VALUES (1, ?, ?)",
+                    (manifest_json, now()),
+                )
+                self.connection.commit()
         except BaseException:
             self.close()
             raise
 
     def close(self) -> None:
         self.connection.close()
+
+    def reopen(self, manifest_json: str) -> None:
+        manifest = self.connection.execute(
+            "SELECT manifest_json FROM run_manifest WHERE id = 1"
+        ).fetchone()
+        if manifest is None or manifest["manifest_json"] != manifest_json:
+            raise ValueError("The saved run manifest does not match the current configuration")
+        if "grade_failures_json" not in {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(attempts)")
+        }:
+            self.connection.execute(
+                "ALTER TABLE attempts ADD COLUMN grade_failures_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        for table in ("model_calls", "attempts"):
+            self.connection.execute(
+                f"UPDATE {table} SET status = 'interrupted', error_type = 'ProcessInterrupted' "
+                "WHERE status = 'running'"
+            )
 
     def start_attempt(self, task_id: str, repetition: int, attempt: int) -> int:
         cursor = self.connection.execute(
@@ -108,11 +142,20 @@ class Ledger:
         status: AttemptStatus,
         started: int,
         error_type: str | None = None,
+        grade_failures: list[GradeFailure] | None = None,
     ) -> None:
         passed = status == "passed" if status in ("passed", "failed") else None
         self.connection.execute(
-            "UPDATE attempts SET status = ?, passed = ?, error_type = ?, duration_ms = ? WHERE id = ?",
-            (status, passed, error_type, elapsed_ms(started), attempt_id),
+            """UPDATE attempts SET status = ?, passed = ?, error_type = ?, duration_ms = ?,
+               grade_failures_json = ? WHERE id = ?""",
+            (
+                status,
+                passed,
+                error_type,
+                elapsed_ms(started),
+                GRADE_FAILURES.dump_json(grade_failures or []).decode(),
+                attempt_id,
+            ),
         )
 
     def start_call(

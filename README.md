@@ -1,6 +1,6 @@
 # TokenBench
 
-TokenBench runs baselines for Python applications and OpenAI-compatible Chat Completions endpoints, plus deterministic policy experiments on targets with hooks. It grades each result by exact match and records attempts, model calls, usage, and policy events in SQLite. The bundled toy RAG suite runs end to end against frozen records and a deterministic fixture model.
+TokenBench runs baselines for Python applications and OpenAI-compatible Chat Completions endpoints, plus deterministic policy experiments on targets with hooks. It grades results with exact matches or field checks and records attempts, model calls, usage, and policy events in SQLite. The bundled toy RAG suite runs end to end against frozen records and a deterministic fixture model.
 
 Follow the [offline benchmark SOP](SOP.md) to verify the baseline, screen policies, and replay a confirmed configuration.
 
@@ -43,6 +43,8 @@ If your checkout is on exFAT, run `export UV_PROJECT_ENVIRONMENT="$HOME/.local/s
 | `tokenbench baseline --suite FILE --out DIRECTORY [--budget-usd USD]` | Runs the selected cases sequentially. The optional USD budget uses the target's per-call bounds and preserves results when it stops a run. `--out` must point to a new or empty directory. A completed benchmark exits successfully regardless of the measured pass rate. Invalid configuration and filesystem errors produce a nonzero exit status. |
 | `tokenbench run --experiment FILE --dry-run` | Validates the experiment, suite, Python entrypoint, policy configuration, and any validation split or budget requirements. It runs zero trials and writes zero output files. |
 | `tokenbench run --experiment FILE [--out DIRECTORY]` | Runs named candidates, single-policy and pairwise screening, or optional Optuna search. It writes comparison and Pareto reports, including completed results when a configured budget stops the run. Output defaults to `runs/<experiment-id>` and must point to a new or empty directory. |
+| `tokenbench compare BASE_SUMMARY CANDIDATE_SUMMARY [--out FILE]` | Compares two saved suite reports on the same dataset, split, and repetitions. Exits 1 for a failed gate and 2 for invalid inputs. |
+| `tokenbench baseline --resume` or `tokenbench run --resume` | Resumes the checkpoint at the specified output directory with the original suite or experiment. Reuses finished trials and restores prior spend from the ledger. |
 
 Run the commands with `uv run` from the project root, or directly in the installed environment.
 
@@ -103,9 +105,43 @@ Each line in `cases.jsonl` holds one task with a unique `task_id`. This example 
 {"schema_version":1,"task_id":"oak-code","input":{"query":"What is Oak Point's catalog code?"},"task_type":"lookup","split":"dev","grader_spec":{"kind":"exact","expected":{"answer":"OP-201"}}}
 ```
 
+### Grade individual fields
+
+Use `kind: fields` to check parts of a JSON answer. Every check must pass. Each `path` contains object keys and zero-based array indexes. An empty path checks the root. `exact` compares JSON values and types. `contains` checks for an exact member of an array. `decimal_close` accepts numbers or decimal strings with an explicit absolute tolerance. `timestamp_lte` checks a timezone-aware timestamp against an inclusive cutoff.
+
+```json
+{"kind":"fields","checks":[{"path":["eps"],"kind":"decimal_close","expected":"0.048","tolerance":"0.001"},{"path":["currency"],"expected":"TWD"},{"path":["citations"],"kind":"contains","expected":"earnings:1"},{"path":["evidence",0,"obtained_at"],"kind":"timestamp_lte","expected":"2025-01-21T09:00:00+08:00"}]}
+```
+
+Reports retain the check path and reason, such as `missing_item` or `after_cutoff`. Expected and returned values stay in the grader.
+
 Optionally add `price_snapshot: prices.json` to the suite to estimate USD cost from frozen per-million input and output rates. The bundled `prices.json` shows the v1 format. Provider-reported cost and token counts take precedence. Cache-read and reasoning counts are included within input and output totals respectively. A snapshot can set `cached_input_usd_per_million` to price cached reads separately. When a call reports cached reads and has neither a provider charge nor a matching cached rate, its cost is unknown.
 
 The [Hypogen example](examples/hypogen/README.md) meters a research app's model requests with an in-process mock and compares exact evidence deduplication and field projection on six cases.
+
+### Compare two revisions in CI
+
+Run both revisions on the same frozen cases, then pass their suite-level `summary.json` files to `compare`. Candidate reports from inside an experiment can also be compared this way.
+
+```sh
+uv run tokenbench compare \
+  runs/base/summary.json runs/candidate/summary.json \
+  --critical-task shutdown-recompute \
+  --max-success-drop 0 \
+  --max-cost-per-success-increase-usd 0.002 \
+  --out runs/revision-gate.json
+```
+
+The gate lists regressed task IDs and field checks, pairs trials by task ID and repetition, and includes retries in total cost. When cost is available for every attempt, cost per success is the total USD cost divided by successful trials. A cost gate also requires at least one success on each side. The PR workflow compares both revisions on the secret-free Hypogen fixture with the same pinned Hypogen code.
+
+### Resume interrupted runs
+
+```sh
+uv run tokenbench baseline --suite suite.yaml --out runs/baseline --budget-usd 0.15 --resume
+uv run tokenbench run --experiment experiment.yaml --out runs/experiment --resume
+```
+
+Keep the output directory and the original suite, dataset, target, policies, and experiment. Resume verifies their fingerprints and reuses completed trials, including exhausted retries. An in-flight attempt left by a stopped process remains in the audit ledger. Its trial can start again, while the budget retains any saved reservation with unknown actual cost. A time cap applies to each invocation. An experiment's USD cap can be increased on resume with `--budget-usd` while the saved spend remains committed. Keep passing the increased cap on subsequent resumes. Older reports can be compared, and resuming requires the checkpoint files created by the resumable runner.
 
 ## Connect an OpenAI-compatible endpoint
 

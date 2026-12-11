@@ -37,3 +37,53 @@ jobs:
         run: uv run --offline --no-sync pytest
       - name: Run the offline CLI smoke test
         run: uv run --offline --no-sync python scripts/ci_smoke.py
+
+  benchmark-regression:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825ba76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825ba76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: ci-baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825ba76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ChiShengChen/hypogen-event-research
+          ref: 3063dca1612bf2e7b214f4ef1f2ea5023d0e4461
+          path: ci-hypogen
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.9'
+          python-version: '3.11'
+      - name: Measure the base revision on the frozen Hypogen suite
+        working-directory: ci-baseline
+        run: |
+          uv sync --locked --no-dev
+          PYTHONPATH="$PWD:$GITHUB_WORKSPACE/ci-hypogen" uv run --offline --no-sync tokenbench baseline \
+            --suite examples/hypogen/suite.yaml --out "$RUNNER_TEMP/hypogen-base" --budget-usd 0
+      - name: Measure and gate the candidate revision
+        run: |
+          uv sync --locked --no-dev
+          PYTHONPATH="$PWD:$GITHUB_WORKSPACE/ci-hypogen" uv run --offline --no-sync tokenbench baseline \
+            --suite examples/hypogen/suite.yaml --out "$RUNNER_TEMP/hypogen-candidate" --budget-usd 0
+          status=0
+          uv run --offline --no-sync tokenbench compare \
+            "$RUNNER_TEMP/hypogen-base/summary.json" "$RUNNER_TEMP/hypogen-candidate/summary.json" \
+            --critical-task shutdown-original --critical-task shutdown-recompute \
+            --critical-task qualification-before-availability --critical-task qualification-after-availability \
+            --critical-task missing-supply-evidence --critical-task asml-historical-cutoff \
+            --max-cost-per-success-increase-usd 0 --out "$RUNNER_TEMP/hypogen-gate.json" || status=$?
+          if test -f "$RUNNER_TEMP/hypogen-gate.json"; then
+            {
+              printf '## Hypogen regression gate\n\n```json\n'
+              cat "$RUNNER_TEMP/hypogen-gate.json"
+              printf '```\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"

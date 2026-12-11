@@ -14,8 +14,8 @@ from tokenbench.budget import StopReason
 from tokenbench.config import ExecutionMode, TargetSpec
 from tokenbench.policies.models import HookName, PolicyAudit
 from tokenbench.pricing import UsageRecord
-from tokenbench.storage import AttemptStatus, CallStatus, Ledger
-from tokenbench.tasks import Split
+from tokenbench.storage import GRADE_FAILURES, AttemptStatus, CallStatus, Ledger
+from tokenbench.tasks import GradeFailure, Split
 
 
 class PolicyManifest(BaseModel):
@@ -35,7 +35,7 @@ class RunManifest(BaseModel):
     case_count: int
     repetitions: int
     max_retries: int
-    grader: Literal["exact-json-v1"] = "exact-json-v1"
+    grader: Literal["exact-json-v1", "field-checks-v1", "mixed-v1"] = "exact-json-v1"
     price_snapshot_id: str | None
     fingerprints: dict[str, str]
     policies: tuple[PolicyManifest, ...] = ()
@@ -59,6 +59,13 @@ class AttemptSummary(BaseModel):
     error_type: str | None
     model_calls: list[CallSummary]
     policy_events: list[PolicyAudit]
+    grade_failures: list[GradeFailure] = Field(default_factory=list)
+
+    @property
+    def untraced(self) -> bool:
+        return not self.model_calls and not (
+            self.status == "interrupted" and self.error_type in ("max_usd", "missing_cost_bound")
+        )
 
 
 class Totals(BaseModel):
@@ -96,11 +103,14 @@ def final_outcomes(
     attempts: Sequence[AttemptSummary], max_retries: int
 ) -> dict[tuple[str, int], bool]:
     final = {(attempt.task_id, attempt.repetition): attempt for attempt in attempts}
+    errors = Counter(
+        (attempt.task_id, attempt.repetition) for attempt in attempts if attempt.status == "error"
+    )
     return {
         key: attempt.passed is True
         for key, attempt in final.items()
         if attempt.status != "interrupted"
-        and (attempt.status != "error" or attempt.attempt > max_retries)
+        and (attempt.status != "error" or errors[key] > max_retries)
     }
 
 
@@ -133,6 +143,7 @@ def summarize(
                 **dict(row),
                 "model_calls": calls_by_attempt[row["id"]],
                 "policy_events": events_by_attempt[row["id"]],
+                "grade_failures": GRADE_FAILURES.validate_json(row["grade_failures_json"]),
             }
         )
         for row in ledger.connection.execute("SELECT * FROM attempts ORDER BY id")
@@ -148,7 +159,7 @@ def summarize(
     reasoning_tokens = [
         call.reasoning_tokens for call in calls if call.reasoning_tokens is not None
     ]
-    untraced = sum(not attempt.model_calls for attempt in attempts)
+    untraced = sum(attempt.untraced for attempt in attempts)
     costs = [call.cost_usd for call in calls if call.cost_usd is not None]
     known_cost = sum(costs, Decimal(0)) if costs else None
     totals = Totals(
@@ -184,6 +195,10 @@ def summarize(
             if row["elapsed_ms"] is not None
         )
         if stop_reason is None
+        and ledger.connection.execute(
+            "SELECT 1 FROM attempts WHERE duration_ms IS NULL LIMIT 1"
+        ).fetchone()
+        is None
         else []
     )
     p95 = latencies[(len(latencies) * 95 + 99) // 100 - 1] if latencies else None
@@ -283,9 +298,19 @@ def render_html(summary: BaselineSummary) -> str:
         ],
     )
     attempts = table(
-        ("Task", "Repetition", "Attempt", "Status", "Error type", "Model calls"),
+        ("Task", "Repetition", "Attempt", "Status", "Error type", "Model calls", "Grade failures"),
         [
-            (a.task_id, a.repetition, a.attempt, a.status, a.error_type or "", len(a.model_calls))
+            (
+                a.task_id,
+                a.repetition,
+                a.attempt,
+                a.status,
+                a.error_type or "",
+                len(a.model_calls),
+                "; ".join(
+                    f"{json.dumps(failure.path)} {failure.reason}" for failure in a.grade_failures
+                ),
+            )
             for a in summary.attempts
         ],
     )

@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from contextlib import nullcontext
 from importlib import import_module
 from pathlib import Path
@@ -161,3 +162,105 @@ def test_real_hypogen_app_mock_comparison(tmp_path: Path, monkeypatch: pytest.Mo
     assert projection["totals"]["known_input_tokens"] < baseline["known_input_tokens"]
     assert projection["regressed_trials"] == []
     assert (output / "pareto.html").is_file()
+
+
+def test_hypogen_live_experiment_meters_provider_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = os.environ.get("TOKENBENCH_HYPOGEN_ROOT")
+    if not checkout:
+        pytest.skip("Set TOKENBENCH_HYPOGEN_ROOT to run the Hypogen checkout integration")
+    monkeypatch.syspath_prepend(checkout)
+    monkeypatch.syspath_prepend(str(ROOT))
+    from research_app import adapters  # type: ignore[import-not-found]
+
+    prepare = import_module("examples.hypogen.prepare_live")
+    config = tmp_path / "live-config"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prepare_live.py",
+            "--out",
+            str(config),
+            "--provider",
+            "provider-fixture",
+            "--model",
+            "configured-model",
+            "--base-url",
+            "https://benchmark.invalid/v1",
+            "--max-call-usd",
+            "0.01",
+            "--budget-usd",
+            "1",
+            "--max-completion-tokens",
+            "2000",
+        ],
+    )
+    prepare.main()
+    monkeypatch.setenv("RESEARCH_LLM_API_KEY", "fixture-live-key")
+    received = []
+    linked = adapters.LinkedFixture()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://benchmark.invalid/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer fixture-live-key"
+        body = json.loads(request.content)
+        assert body["model"] == "configured-model"
+        assert body["max_completion_tokens"] == 2000
+        payload = json.loads(body["messages"][1]["content"])
+        received.append(payload)
+        if "question" in payload:
+            question = payload["question"]
+            answer = linked.answer(payload["report"], question)
+            response = {
+                **answer.model_dump(mode="json"),
+                "coverage": [
+                    {
+                        "requirement": question,
+                        "status": "answered" if answer.evidence_ids else "unavailable",
+                    }
+                ],
+                "calculation_ids": [],
+                "business_linkages": [],
+                "business_linkage_gap": None,
+            }
+        else:
+            response = linked.hypotheses(payload).model_dump(mode="json")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": json.dumps(response)}, "finish_reason": "stop"}
+                ],
+                "usage": {
+                    "prompt_tokens": 42,
+                    "completion_tokens": 8,
+                    "cost_usd": "0.001",
+                    "prompt_tokens_details": {"cached_tokens": 12},
+                },
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **options: client(
+            transport=httpx.MockTransport(respond),
+            **options,
+        ),
+    )
+    cli = CliRunner()
+    output = tmp_path / "results"
+    command = ["run", "--experiment", str(config / "live-experiment.yaml")]
+    dry_run = cli.invoke(app, [*command, "--dry-run"])
+    assert dry_run.exit_code == 0 and not received
+    result = cli.invoke(app, [*command, "--out", str(output)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    comparison = json.loads((output / "comparison.json").read_text())
+    assert comparison["validation"]["confirmed"] == ["evidence-dedup", "evidence-projection"]
+    assert comparison["baseline"]["usage_sources"] == {"provider": 8}
+    assert comparison["baseline"]["known_cached_input_tokens"] == 96
+    assert comparison["validation"]["baseline"]["successful_trials"] == 5
+    assert b"fixture-live-key" not in (output / "baseline/baseline.sqlite3").read_bytes()

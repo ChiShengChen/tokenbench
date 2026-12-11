@@ -38,6 +38,15 @@ class TraceSink:
     _policies: PolicySession | None = None
     _budget: ExperimentBudget | None = None
 
+    @property
+    def target(self) -> TargetSpec:
+        """The configured target identity and non-secret options."""
+        return self._target
+
+    @property
+    def has_usd_budget(self) -> bool:
+        return self._budget is not None and self._budget.limits.max_usd is not None
+
     def apply_context(
         self,
         hook: ContextHook,

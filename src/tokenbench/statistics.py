@@ -47,9 +47,11 @@ class TaskDifference:
 
 
 def task_usage(attempts: Sequence[AttemptSummary]) -> tuple[int | None, Decimal | None]:
-    if not attempts or any(not attempt.model_calls for attempt in attempts):
+    if not attempts or any(attempt.untraced for attempt in attempts):
         return None, None
     calls = [call for attempt in attempts for call in attempt.model_calls]
+    if not calls:
+        return None, None
     tokens = None
     if all(call.input_tokens is not None and call.output_tokens is not None for call in calls):
         tokens = sum((call.input_tokens or 0) + (call.output_tokens or 0) for call in calls)

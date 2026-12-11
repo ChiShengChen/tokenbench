@@ -66,4 +66,4 @@ Compare the confirmed candidate's success counts and token totals between `scree
 
 ## Field Notes
 
-- [verified: 2026-12] To resume in a new shell, set `run_dir` to the recorded path and start at the first stage without a verified result. TokenBench requires a new or empty output directory. If a stage left partial output, keep it for inspection and use a fresh output directory for the retry. Point later steps at that retry's artifacts.
+- [verified: 2026-12] To resume in a new shell, set `run_dir` to the recorded path and start at the first stage without a verified result. If a stage was interrupted after creating a checkpoint, repeat that stage with `--resume` and the same output path. [Resume interrupted runs](README.md#resume-interrupted-runs)
